@@ -3,24 +3,23 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-qwp := env("QWP_EMBEDDED", "../qwp-embedded")
 dummy := "WIFI_SSID=ci WIFI_PASSWORD=ci QUESTDB_ADDR=127.0.0.1:9000 THERMO_MASTER=" + sha256("")
 
 default:
     @just --list
 
-# Host tests for src/lib.rs, against a qwp-embedded checkout (QWP_EMBEDDED, default ../qwp-embedded)
-test:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
-    rustc +stable --edition 2024 --crate-type rlib --crate-name qwp_embedded {{qwp}}/src/lib.rs -o "$t/libqwp_embedded.rlib"
-    rustc +stable --edition 2024 --test src/lib.rs --extern qwp_embedded="$t/libqwp_embedded.rlib" -o "$t/thermo-tests"
-    "$t/thermo-tests"
+# Host tests for src/lib.rs, against the qwp-embedded rev Cargo.toml pins (QWP_EMBEDDED=<checkout> overrides)
+test *args:
+    scripts/host-test.sh {{args}}
 
-# What CI runs: fmt, clippy (with dummy secrets), host tests
-check: test
+# What the gateway sends, against a real QuestDB in Docker (testcontainers)
+questdb-test *args:
+    scripts/questdb-test.sh {{args}}
+
+# What CI runs: fmt, clippy (with dummy secrets), host tests, QuestDB
+check: test questdb-test
     cargo fmt --all -- --check
+    cargo +stable fmt --manifest-path questdb-test/Cargo.toml -- --check
     [ ! -f ~/export-esp.sh ] || . ~/export-esp.sh; env {{dummy}} cargo clippy --release -- -D warnings
 
 # Build node firmware and flash the next board on USB (press its RESET)

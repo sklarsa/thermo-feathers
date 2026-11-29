@@ -261,7 +261,7 @@ The 4 MB flash holds the bootloader, two app slots for OTA, and three small data
 | 0x8000 | 4 KB | partition table | This table | First USB flash only |
 | 0x9000 | 4 KB | creds | Node: its ESP-NOW key (`src/keys.rs`) | `scripts/flash-node.sh` |
 | 0xA000 | 8 KB | settings | Gateway: node names, unit, wake interval, address overrides | The gateway's Settings page |
-| 0xC000 | 8 KB | otadata | Which app slot to boot, and its verify state | Firmware during OTA, bootloader on rollback |
+| 0xC000 | 8 KB | otadata | Which app slot to boot, and its verify state | scripts/flash-node.sh, firmware during OTA, bootloader on rollback |
 | 0xE000 | 8 KB | (free) | Padding up to the 64 KB alignment app slots need | n/a |
 | 0x10000 | 1,984 KB | ota_0 | App image, slot A | First flash, then OTA |
 | 0x200000 | 1,984 KB | ota_1 | App image, slot B | OTA |
@@ -279,8 +279,10 @@ ota_1,      app,  ota_1,   0x200000, 0x1F0000
 spare,      0x40, 0x02,    0x3F0000, 0x10000
 ```
 
-- No factory partition. With otadata erased, the bootloader boots ota_0, where espflash puts the
-  first image. Erase otadata on first flash.
+- No factory partition. espflash puts the first image in ota_0, and scripts/flash-node.sh then
+  erases otadata and writes one entry naming ota_0 as good (seq 1, VALID). The bootloader boots
+  ota_0 either way, but without the entry nothing says that image is good, and a confirmed first
+  update that keeps crashing couldn't fall back to it.
 - App slots are about 1.9 MB each, well above what a no_std node image needs.
 - No nvs or phy_init partitions, since the bare-metal stack doesn't use them. If esp-radio can save
   radio calibration data, the free gap or spare can hold it.
@@ -369,7 +371,8 @@ DEDUP UPSERT KEYS(ts);
 -- The gateway writes a row on every rename
 CREATE TABLE IF NOT EXISTS device_locations (
   ts TIMESTAMP, device SYMBOL, room SYMBOL, nickname SYMBOL
-) TIMESTAMP(ts) PARTITION BY YEAR WAL;
+) TIMESTAMP(ts) PARTITION BY YEAR WAL
+DEDUP UPSERT KEYS(ts, device);
 ```
 
 Hourly temperature per room, in °F:

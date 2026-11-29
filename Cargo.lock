@@ -1582,7 +1582,7 @@ dependencies = [
 [[package]]
 name = "qwp-embedded"
 version = "0.1.0"
-source = "git+https://github.com/sklarsa/qwp-embedded?rev=3cbbe9837abb91148b96c3f2beae250dcbb868d7#3cbbe9837abb91148b96c3f2beae250dcbb868d7"
+source = "git+https://github.com/sklarsa/qwp-embedded?rev=510758fc2f6fcb0a2bf18ce708365dc08dbbeaeb#510758fc2f6fcb0a2bf18ce708365dc08dbbeaeb"
 dependencies = [
  "embassy-net",
  "embassy-sync 0.8.0",

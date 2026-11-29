@@ -119,6 +119,18 @@ mod tests {
         assert_eq!(parse(&bad), None);
     }
 
+    /// scripts/flash-node.sh writes this after a USB flash: slot 0, confirmed.
+    #[test]
+    fn matches_flash_node_script() {
+        let hex: String = entry(1, VALID).iter().map(|b| format!("{b:02x}")).collect();
+        let script = include_str!("../scripts/flash-node.sh");
+        assert!(
+            script.contains(&format!("ota={hex}\n")),
+            "flash-node.sh: ota={hex}"
+        );
+        assert_eq!(current(&entry(1, VALID), &ERASED), Some((0, 1, VALID)));
+    }
+
     #[test]
     fn higher_seq_wins() {
         assert_eq!(current(&ERASED, &ERASED), None);

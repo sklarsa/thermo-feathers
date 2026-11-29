@@ -134,9 +134,21 @@ The settings live in the gateway's flash.
 
 ## Host tests and CI
 
-`just test` runs the logic in `src/lib.rs` and its modules on the host, against a checkout of
-qwp-embedded next to this repo (or `QWP_EMBEDDED`). `just check` runs what CI does: those tests,
-fmt, and clippy with dummy secrets.
+`just test` ([scripts/host-test.sh](scripts/host-test.sh)) runs the logic in `src/lib.rs` and its
+modules on the host, against the qwp-embedded rev `Cargo.toml` pins, fetched once into `target/`.
+`QWP_EMBEDDED=<checkout>` tests against a local one instead, and says so if it's at another rev.
+`just questdb-test` ([questdb-test/](questdb-test/tests/questdb.rs), needs Docker) starts QuestDB
+with testcontainers, creates the tables from SPEC.md's SQL, and sends what the gateway's `encode`
+writes: it fails if QuestDB rejects a message, gains a column SPEC.md's tables don't have, or keeps
+a duplicate when a message is re-sent after a reconnect. Its `Cargo.toml` pins the same
+qwp-embedded rev as the firmware's; `just test` fails if they differ. `just check` runs what CI
+does: those tests, fmt, and clippy with dummy secrets.
+
+Anything the firmware decides that doesn't need hardware lives in the library so those tests reach
+it: what an ESP-NOW frame is (`proto::heard`), whether an image is fit to boot (`image::verify`,
+for uploads and for flash), updates and rollbacks on flash (`slots`, against a fake flash laid out
+from partitions.csv; only which slot is running comes from the chip), node IDs from the web page. Parsers that read the network or flash
+also get tens of thousands of random and mutated inputs (`untrusted_input` in `src/lib.rs`).
 
 ## Enclosure
 
