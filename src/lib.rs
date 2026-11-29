@@ -8,6 +8,7 @@ pub mod keys;
 pub mod otadata;
 pub mod proto;
 pub mod sha256;
+pub mod slots;
 pub mod web;
 
 /// Sample flags (SPEC.md, Buffering and batching).
@@ -917,5 +918,168 @@ mod tests {
                 s: st
             })
         );
+    }
+
+    /// Random and mutated bytes into every parser that reads the network or flash: none may
+    /// panic, and whatever decodes must encode back to itself. Seeded, so a failure repeats.
+    mod untrusted_input {
+        use crate::proto::{self, FRAME_MAX, Frame};
+        use crate::{image, keys, otadata, web};
+
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                // xorshift64
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn below(&mut self, n: usize) -> usize {
+                (self.next() % n.max(1) as u64) as usize
+            }
+            /// `seed` with a few bytes changed, then maybe cut short or run on.
+            fn mutate(&mut self, seed: &[u8], out: &mut Vec<u8>) {
+                out.clear();
+                out.extend_from_slice(seed);
+                for _ in 0..1 + self.below(4) {
+                    if out.is_empty() {
+                        break;
+                    }
+                    let i = self.below(out.len());
+                    out[i] = match self.below(3) {
+                        0 => out[i] ^ 1 << self.below(8),
+                        1 => self.next() as u8,
+                        _ => [0, 0xFF, 0x7F, 0x80][self.below(4)],
+                    };
+                }
+                match self.below(4) {
+                    0 => out.truncate(self.below(out.len() + 1)),
+                    1 => out.extend((0..self.below(8)).map(|_| self.next() as u8)),
+                    _ => {}
+                }
+            }
+        }
+
+        const ROUNDS: usize = 20_000;
+
+        fn frames() -> Vec<Vec<u8>> {
+            let mut status = proto::NodeStatus::default();
+            status.fw = *b"0.4.0-abcdef";
+            let mut samples = [crate::Sample::default(); proto::MAX_SAMPLES];
+            samples[0] = crate::Sample::new(1_700_000_000, 21.5, 40.0, 0);
+            [
+                Frame::Discover,
+                Frame::Hello { channel: 6 },
+                Frame::Data {
+                    nonce: 1,
+                    status,
+                    n: 1,
+                    samples,
+                },
+                Frame::Reply(proto::Reply {
+                    nonce: 1,
+                    stored: 1,
+                    epoch_us: 1,
+                    wake_s: 60,
+                    flags: 0,
+                }),
+                Frame::Fetch { offset: 256 },
+                Frame::Chunk {
+                    sha: [3; 32],
+                    total: 1000,
+                    offset: 128,
+                    n: 128,
+                    data: [9; proto::CHUNK],
+                },
+            ]
+            .iter()
+            .map(|f| {
+                let mut b = [0; FRAME_MAX];
+                let n = proto::encode(f, &mut b);
+                b[..n].to_vec()
+            })
+            .collect()
+        }
+
+        #[test]
+        fn frames_decode_or_refuse() {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+            let key = keys::node_key(&[7; 32], &[1, 2, 3, 4, 5, 6]);
+            let seeds = frames();
+            let mut b = Vec::new();
+            for round in 0..ROUNDS {
+                rng.mutate(&seeds[round % seeds.len()], &mut b);
+                if let Some(f) = proto::decode(&b) {
+                    let mut out = [0; FRAME_MAX];
+                    let n = proto::encode(&f, &mut out);
+                    assert_eq!(proto::decode(&out[..n]), Some(f), "round {round}: {b:02x?}");
+                }
+                let _ = proto::heard(&key, &b);
+                let _ = keys::open(&key, keys::Dir::ToNode, &b);
+            }
+        }
+
+        #[test]
+        fn http_and_forms_never_panic() {
+            let mut rng = Rng(42);
+            let seeds: [&[u8]; 3] = [
+                b"POST /update?to=610338,4a4d9c HTTP/1.1\r\nHost: g\r\nContent-Length: 12\r\n\r\nid=1&name=a+b",
+                b"GET /settings/saved HTTP/1.1\r\n\r\n",
+                b"POST /name HTTP/1.0\r\ncontent-length:  99999999999999999999\r\n\r\n",
+            ];
+            let mut b = Vec::new();
+            for round in 0..ROUNDS {
+                rng.mutate(seeds[round % seeds.len()], &mut b);
+                if let Some(h) = web::parse_head(&b) {
+                    assert!(h.len <= b.len());
+                    let _ = (h.post, h.path, h.query, h.content_length);
+                }
+                let mut out = [0; 16];
+                for key in ["id", "name", "to", ""] {
+                    if let Some(v) = web::form_value(&b, key, &mut out) {
+                        let _ = (web::parse_id(v), web::parse_ids(v));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn flash_contents_never_panic() {
+            let mut rng = Rng(7);
+            let settings = web::Settings::DEFAULT.to_bytes();
+            let entry = otadata::entry(3, otadata::VALID);
+            let creds = keys::Creds::for_node(&[7; 32], &[1, 2, 3, 4, 5, 6]).to_bytes();
+            let mut img = vec![0u8; 512];
+            img[0] = 0xE9;
+            img[1] = 1;
+            img[23] = 1;
+            img[28..32].copy_from_slice(&200u32.to_le_bytes());
+            let mut b = Vec::new();
+            for _ in 0..ROUNDS {
+                rng.mutate(&settings, &mut b);
+                b.resize(web::SETTINGS_LEN, 0);
+                if let Some(s) = web::Settings::from_bytes(b.as_slice().try_into().unwrap()) {
+                    assert_eq!(web::Settings::from_bytes(&s.to_bytes()), Some(s));
+                }
+                rng.mutate(&entry, &mut b);
+                b.resize(32, 0xFF);
+                let e: &[u8; 32] = b.as_slice().try_into().unwrap();
+                let _ = (
+                    otadata::parse(e),
+                    otadata::current(e, &entry),
+                    otadata::current(&entry, e),
+                );
+                rng.mutate(&creds, &mut b);
+                let _ = keys::Creds::from_bytes(&b);
+                rng.mutate(&img, &mut b);
+                for project in [image::NODE_PROJECT, image::GATEWAY_PROJECT] {
+                    let _ = image::check_upload(&b, project);
+                }
+                let _ = image::app_desc(&b);
+                let hex: String = b.iter().take(64).map(|&c| (c % 128) as char).collect();
+                let _ = keys::parse_master(&hex);
+            }
+        }
     }
 }

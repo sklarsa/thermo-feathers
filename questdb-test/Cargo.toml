@@ -1,0 +1,22 @@
+# The QuestDB integration test: src/lib.rs's messages against a real QuestDB, in Docker. A host
+# package of its own, outside the firmware's build; scripts/questdb-test.sh runs it.
+[package]
+name    = "questdb-test"
+edition = "2024"
+publish = false
+
+# src/lib.rs, built for the host. Its unit tests stay with scripts/host-test.sh.
+[lib]
+name    = "thermo_feathers"
+path    = "../src/lib.rs"
+test    = false
+doctest = false
+
+[dependencies]
+# keep in step with ../Cargo.toml: scripts/host-test.sh fails if they differ
+qwp-embedded = { git = "https://github.com/sklarsa/qwp-embedded", rev = "510758fc2f6fcb0a2bf18ce708365dc08dbbeaeb" }
+
+[dev-dependencies]
+testcontainers = { version = "0.28.0", features = ["blocking"] }
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+ureq = { version = "3.5.2", default-features = false }

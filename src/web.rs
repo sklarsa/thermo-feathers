@@ -790,6 +790,26 @@ fn hex(b: u8) -> Option<u8> {
 
 /// `key`'s value in a form body (`application/x-www-form-urlencoded`), decoded into `out`. `None`
 /// if it's missing, longer than `out` or not UTF-8.
+/// A node ID as `device_id` writes it: 6 lowercase hex digits.
+pub fn parse_id(s: &str) -> Option<[u8; 6]> {
+    let id: [u8; 6] = s.as_bytes().try_into().ok()?;
+    id.iter()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        .then_some(id)
+}
+
+/// Comma-separated node IDs, as `?to=` gives them. Empty entries are skipped, and IDs past
+/// MAX_NODES ignored.
+pub fn parse_ids(s: &str) -> Result<([[u8; 6]; MAX_NODES], usize), &'static str> {
+    let mut ids = [[0u8; 6]; MAX_NODES];
+    let mut n = 0;
+    for id in s.split(',').filter(|i| !i.is_empty()).take(MAX_NODES) {
+        ids[n] = parse_id(id).ok_or("node IDs are 6 lowercase hex digits")?;
+        n += 1;
+    }
+    Ok((ids, n))
+}
+
 pub fn form_value<'a>(body: &[u8], key: &str, out: &'a mut [u8]) -> Option<&'a str> {
     for pair in body.split(|&b| b == b'&') {
         let (k, v) = match pair.iter().position(|&b| b == b'=') {
@@ -1020,5 +1040,25 @@ mod tests {
         assert_eq!(form_value(b"a&b=1", "a", &mut [0; 4]), Some("")); // key only
         let long = [b"n=".as_slice(), &[b'x'; 40]].concat();
         assert_eq!(form_value(&long, "n", &mut [0; 4]), None);
+    }
+
+    #[test]
+    fn node_ids() {
+        assert_eq!(parse_id("4a4d9c"), Some(*b"4a4d9c"));
+        assert_eq!(
+            parse_id(
+                core::str::from_utf8(&crate::device_id(&[0, 0, 0, 0x4A, 0x4D, 0x9C])).unwrap()
+            ),
+            Some(*b"4a4d9c")
+        );
+        for bad in ["4A4D9C", "4a4d9", "4a4d9c0", "4a4d9g", "", "4a 4d9"] {
+            assert_eq!(parse_id(bad), None, "{bad:?}");
+        }
+        let (ids, n) = parse_ids("610338,,4a4d9c,").unwrap();
+        assert_eq!(&ids[..n], &[*b"610338", *b"4a4d9c"]);
+        assert_eq!(parse_ids("").map(|r| r.1), Ok(0));
+        assert!(parse_ids("610338,nope").is_err());
+        let many = ["000001"; MAX_NODES + 2].join(",");
+        assert_eq!(parse_ids(&many).map(|r| r.1), Ok(MAX_NODES));
     }
 }

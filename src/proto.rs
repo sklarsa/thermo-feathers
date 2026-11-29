@@ -1,6 +1,7 @@
 //! What nodes and the gateway say to each other over ESP-NOW. Every frame starts
 //! `[MAGIC, VERSION, kind]`; fields follow little-endian, one by one.
 
+use crate::keys::{self, Dir};
 use crate::{Clock, Sample, SampleRing};
 
 pub const MAGIC: u8 = b'T';
@@ -351,6 +352,32 @@ pub fn apply_reply(
     Some(sync)
 }
 
+/// A frame the gateway heard, by what `heard` makes of it.
+#[derive(Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)] // moved once per frame, like decode's Option<Frame>; no heap to box into
+pub enum Heard<'a> {
+    /// Tagged with its sender's key: the frame, and its tag, which a reply to it answers.
+    Ours(Frame, &'a [u8]),
+    /// One of ours, untagged or tagged with another key: a node flashed without its key, with
+    /// another master's, or someone spoofing a node's MAC.
+    Unsigned,
+    /// Someone else's ESP-NOW, or ours from a newer version.
+    Other,
+}
+
+/// What `b`, from the node whose key is `key`, is. Nothing but `Ours` is acted on.
+pub fn heard<'a>(key: &[u8; 16], b: &'a [u8]) -> Heard<'a> {
+    if let Some(f) = keys::open(key, Dir::ToGateway, b).and_then(decode) {
+        return Heard::Ours(f, &b[b.len() - keys::TAG..]);
+    }
+    let untagged = b.len().checked_sub(keys::TAG).map_or(b, |n| &b[..n]);
+    if decode(b).is_some() || decode(untagged).is_some() {
+        Heard::Unsigned
+    } else {
+        Heard::Other
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,5 +513,40 @@ mod tests {
         assert_eq!(decode(&d[..n]), None);
         d[DATA_FIXED - 1] = 1; // claims a sample that isn't there
         assert_eq!(decode(&d[..n]), None);
+    }
+
+    #[test]
+    fn gateway_acts_only_on_tagged_frames() {
+        let master = [7u8; 32];
+        let mac = [1, 2, 3, 4, 5, 6];
+        let key = keys::node_key(&master, &mac);
+        let fetch = Frame::Fetch { offset: 128 };
+        let mut b = [0; FRAME_MAX];
+        let len = encode(&fetch, &mut b);
+        let plain = b;
+        let sealed = keys::seal(&key, Dir::ToGateway, &mut b, len);
+        let tag = &b[len..sealed];
+        assert_eq!(heard(&key, &b[..sealed]), Heard::Ours(fetch, tag));
+
+        assert_eq!(heard(&key, &plain[..len]), Heard::Unsigned); // no key flashed
+        let other = keys::node_key(&[8; 32], &mac);
+        assert_eq!(heard(&other, &b[..sealed]), Heard::Unsigned); // another master's
+        let neighbour = keys::node_key(&master, &[1, 2, 3, 4, 5, 7]);
+        assert_eq!(heard(&neighbour, &b[..sealed]), Heard::Unsigned); // another node's MAC
+        let mut toward_node = plain;
+        let n = keys::seal(&key, Dir::ToNode, &mut toward_node, len);
+        assert_eq!(heard(&key, &toward_node[..n]), Heard::Unsigned); // the gateway's own, bounced back
+        for i in 0..sealed {
+            let mut x = b;
+            x[i] ^= 1;
+            assert_ne!(
+                heard(&key, &x[..sealed]),
+                Heard::Ours(fetch, tag),
+                "flip at {i}"
+            );
+        }
+        assert_eq!(heard(&key, &b[..sealed - 1]), Heard::Other); // tag cut short: not a frame at all
+        assert_eq!(heard(&key, &[]), Heard::Other);
+        assert_eq!(heard(&key, &[0xAA; 40]), Heard::Other); // someone else's ESP-NOW
     }
 }

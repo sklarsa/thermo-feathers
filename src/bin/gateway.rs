@@ -84,7 +84,6 @@ const PASSWORD: &str = env!("WIFI_PASSWORD");
 const MASTER: &str = env!("THERMO_MASTER");
 const QUESTDB: &str = env!("QUESTDB_ADDR"); // ip:port of QuestDB's HTTP endpoint, e.g. 192.168.1.10:9000
 const NTP_SERVER: &str = "pool.ntp.org";
-const GATEWAY_PROJECT: &str = "thermo-gateway";
 /// A new gateway image that hasn't reached WiFi, the time server and QuestDB by then restarts, and
 /// the bootloader goes back to the old one. Nodes don't come into it: an image that can't hear
 /// them still takes the next upload, and dead nodes mustn't block one.
@@ -228,7 +227,7 @@ async fn main(spawner: Spawner) -> ! {
     // A confirmed image that keeps crashing: the bootloader only rolls back unconfirmed ones.
     if !trial && panics() >= PANICS_TO_FALL_BACK {
         set_panics(0);
-        if flash::fall_back(&mut flash, GATEWAY_PROJECT) {
+        if flash::fall_back(&mut flash, image::GATEWAY_PROJECT) {
             esp_hal::system::software_reset();
         }
     }
@@ -327,19 +326,18 @@ async fn espnow(mut esp: EspNow, ring: Shared) -> ! {
         // Only a frame tagged with this MAC's key is one of ours. Anything else, spoofed or from
         // a node flashed without its key, is counted and dropped before it touches anything.
         let key = keys::node_key(&master, &src);
-        let Some(frame) = keys::open(&key, Dir::ToGateway, r.data()).and_then(proto::decode) else {
-            // ours untagged, or tagged with another master's key
-            let d = r.data();
-            let untagged = d.len().checked_sub(keys::TAG).map_or(d, |n| &d[..n]);
-            if proto::decode(d).is_some() || proto::decode(untagged).is_some() {
+        let data = r.data();
+        let (frame, tag) = match proto::heard(&key, data) {
+            proto::Heard::Ours(frame, tag) => (frame, tag),
+            proto::Heard::Unsigned => {
                 UNSIGNED.lock(|u| u.set((u.get().0.wrapping_add(1), device_id(&src))));
+                continue;
             }
-            continue;
+            proto::Heard::Other => continue,
         };
         FRAMES.fetch_add(1, Relaxed);
         let lmk = keys::lmk(&key);
         // a Reply is tagged as the answer to this frame's tag, so it can't be replayed later
-        let tag = &r.data()[r.data().len() - keys::TAG..];
         let mut reply_to: &[u8] = &[];
         let len = match frame {
             // Not before joining WiFi: until then the radio is scanning, and a node would keep a
@@ -1011,12 +1009,9 @@ fn see_other(to: &str) -> alloc::string::String {
 /// A rename from the form: saved to flash, and to `device_locations` once the gateway has time.
 fn rename(body: &[u8], ring: Shared) -> Result<(), &'static str> {
     let (mut ib, mut nb) = ([0u8; 6], [0u8; 128]);
-    let id: [u8; 6] = web::form_value(body, "id", &mut ib)
-        .filter(|i| i.len() == 6 && i.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or("That isn't a node ID.")?
-        .as_bytes()
-        .try_into()
-        .map_err(|_| "That isn't a node ID.")?;
+    let id = web::form_value(body, "id", &mut ib)
+        .and_then(web::parse_id)
+        .ok_or("That isn't a node ID.")?;
     let name = web::form_value(body, "name", &mut nb).ok_or("That name is too long.")?;
     let mut copy = [0u8; web::NAME_MAX];
     let (s, stored) = UI.lock(|u| {
@@ -1152,37 +1147,9 @@ async fn receive(
     Ok(())
 }
 
-/// A whole, intact app image of `project`: its version and its own SHA-256.
-fn check_image<'a>(img: &'a [u8], project: &str) -> Result<(&'a str, [u8; 32]), &'static str> {
-    let read = |o: u32, b: &mut [u8]| match img.get(o as usize..o as usize + b.len()) {
-        Some(s) => {
-            b.copy_from_slice(s);
-            true
-        }
-        None => false,
-    };
-    let at = image::digest_offset(read, img.len() as u32).ok_or("not an ESP app image")? as usize;
-    if at + 32 != img.len() {
-        return Err("bytes after the image's end");
-    }
-    let digest = sha256(&img[..at]);
-    if digest[..] != img[at..] {
-        return Err("the image is damaged: its SHA-256 doesn't match");
-    }
-    let (version, p) = image::app_desc(img).ok_or("no app description")?;
-    if p != project {
-        return Err(if project == image::NODE_PROJECT {
-            "that isn't node firmware"
-        } else {
-            "that isn't gateway firmware"
-        });
-    }
-    Ok((version, digest))
-}
-
 /// A node image to roll out, and which nodes `to` names.
 fn check(img: &[u8], ids: &[[u8; 6]]) -> Result<(Rollout, [u8; 32]), &'static str> {
-    let (version, digest) = check_image(img, image::NODE_PROJECT)?;
+    let (version, digest) = image::check_upload(img, image::NODE_PROJECT)?;
     let fw = image::build_id(version, &digest);
     Ok((Rollout::new(fw, img.len() as u32, ids), sha256(img)))
 }
@@ -1201,18 +1168,7 @@ fn targets(query: &[u8]) -> Result<([[u8; 6]; web::MAX_NODES], usize), &'static 
             n += 1;
         }
     } else {
-        for id in to.split(',').filter(|i| !i.is_empty()) {
-            if n == web::MAX_NODES {
-                break;
-            }
-            ids[n] = id
-                .as_bytes()
-                .try_into()
-                .ok()
-                .filter(|i: &[u8; 6]| i.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-                .ok_or("node IDs are 6 lowercase hex digits")?;
-            n += 1;
-        }
+        (ids, n) = web::parse_ids(to)?;
     }
     if n == 0 {
         return Err("no nodes to update");
@@ -1288,7 +1244,7 @@ async fn self_update(
 /// Writes a gateway image to the slot we didn't boot from and points otadata at it. Returns its
 /// build ID.
 async fn install(img: &[u8]) -> Result<[u8; 12], &'static str> {
-    let (version, digest) = check_image(img, GATEWAY_PROJECT)?;
+    let (version, digest) = image::check_upload(img, image::GATEWAY_PROJECT)?;
     let slot = with_flash(flash::spare)
         .flatten()
         .ok_or("can't find the other app slot")?;
@@ -1302,7 +1258,7 @@ async fn install(img: &[u8]) -> Result<[u8; 12], &'static str> {
             .ok_or("flash write")?;
         Timer::after_millis(10).await; // let ESP-NOW and the network run between sectors
     }
-    with_flash(|f| flash::verify(f, slot, GATEWAY_PROJECT)).ok_or("no flash")??;
+    with_flash(|f| flash::verify(f, slot, image::GATEWAY_PROJECT)).ok_or("no flash")??;
     with_flash(|f| flash::boot_next(f, slot)).ok_or("no flash")??;
     Ok(image::build_id(version, &digest))
 }
