@@ -66,6 +66,9 @@ const CHUNK_WAIT: Duration = Duration::from_millis(100);
 const UPDATE_BACKOFF_S: u32 = 3600;
 /// Longest a send waits for ESP-NOW's MAC-layer answer.
 const SEND_WAIT: Duration = Duration::from_millis(100);
+/// The gauge's charge rate jitters about ±4.4 %/h on battery; USB charges at about 20 %/h.
+/// ponytail: misses the slow taper near full, which barely warms the board
+const CHARGING_RATE: f32 = 10.0;
 const CRITICAL_V: f32 = 3.5; // no radio below this: its current spikes can brown the board out
 const FLASH_WINDOW: Duration = Duration::from_secs(30);
 const REPLY_WAIT: Duration = Duration::from_millis(50);
@@ -306,7 +309,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     stemma.set_low();
     drop(i2c);
 
-    let charging = st.charge_rate > 0.0;
+    let charging = st.charge_rate > CHARGING_RATE;
     let critical = st.battery_v < CRITICAL_V && !charging;
     if charging {
         flags |= CHARGING;
@@ -350,7 +353,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
         }
         st.update_skip = st.update_skip.saturating_sub(1);
         if flags.is_some_and(|f| f & UPDATE != 0) {
-            let charging = st.charge_rate > 0.0;
+            let charging = st.charge_rate > CHARGING_RATE;
             if st.update_skip > 0 {
                 info!(
                     "update offered; {} wakes until we try again",

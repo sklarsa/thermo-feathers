@@ -126,7 +126,7 @@ Sample flags:
 | 0 | SENSOR_FAIL | SHT41 read failed; values are NaN |
 | 1 | OUT_OF_RANGE | Value failed validation; values are NaN |
 | 2 | TIME_UNSYNCED | Taken before the first time sync; timestamp converted afterwards |
-| 3 | CHARGING | Gauge reported a positive charge rate. Charging warms the board, so treat these readings as suspect. A full battery still on USB doesn't show up here |
+| 3 | CHARGING | Gauge reported a charge rate over 10 %/h (on battery it jitters about ±4.4 %/h). Charging warms the board, so treat these readings as suspect. A full battery still on USB doesn't show up here |
 
 ## Radio
 
