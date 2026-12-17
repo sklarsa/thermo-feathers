@@ -275,8 +275,18 @@ pub enum Progress {
     /// Fetched the last chunk: it should come back on the new build.
     Sent,
     Done,
-    /// Came back on its old build: the update didn't take, or rolled back. Not offered again.
+    /// Came back on its previous build: the update didn't take, or rolled back. Not offered again.
     Failed,
+    /// Running a build other than the rollout's target or its pre-update build (e.g. USB-flashed).
+    Unknown,
+}
+
+/// One node targeted by a rollout, with its progress and the build it ran before the rollout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Target {
+    pub id: [u8; 6],
+    pub progress: Progress,
+    pub prev_fw: Option<[u8; 12]>,
 }
 
 /// The firmware image the gateway holds, and which nodes are to get it.
@@ -285,14 +295,18 @@ pub struct Rollout {
     /// The image's build ID, as the node will report it.
     pub fw: [u8; 12],
     pub len: u32,
-    pub targets: [Option<([u8; 6], Progress)>; MAX_NODES],
+    pub targets: [Option<Target>; MAX_NODES],
 }
 
 impl Rollout {
     pub fn new(fw: [u8; 12], len: u32, ids: &[[u8; 6]]) -> Self {
         let mut targets = [None; MAX_NODES];
         for (t, id) in targets.iter_mut().zip(ids) {
-            *t = Some((*id, Progress::Waiting));
+            *t = Some(Target {
+                id: *id,
+                progress: Progress::Waiting,
+                prev_fw: None,
+            });
         }
         Self { fw, len, targets }
     }
@@ -301,16 +315,12 @@ impl Rollout {
         self.targets
             .iter()
             .flatten()
-            .find(|t| t.0 == *id)
-            .map(|t| t.1)
+            .find(|t| t.id == *id)
+            .map(|t| t.progress)
     }
 
-    fn get(&mut self, id: &[u8; 6]) -> Option<&mut Progress> {
-        self.targets
-            .iter_mut()
-            .flatten()
-            .find(|t| t.0 == *id)
-            .map(|t| &mut t.1)
+    fn get(&mut self, id: &[u8; 6]) -> Option<&mut Target> {
+        self.targets.iter_mut().flatten().find(|t| t.id == *id)
     }
 
     /// Whether `id`'s next reply asks it to fetch the image.
@@ -324,20 +334,34 @@ impl Rollout {
     /// A Data frame from `id`, which runs build `fw`.
     pub fn heard(&mut self, id: &[u8; 6], fw: &[u8; 12]) {
         let new = self.fw;
-        if let Some(p) = self.get(id) {
-            if *fw == new {
-                *p = Progress::Done;
-            } else if matches!(*p, Progress::Sent | Progress::Done) {
-                // back on its old build: it never confirmed the new one
-                *p = Progress::Failed;
+        let Some(t) = self.get(id) else {
+            return;
+        };
+        if *fw == new {
+            t.progress = Progress::Done;
+            return;
+        }
+        match t.progress {
+            Progress::Waiting | Progress::Sending(_) => {
+                // remember the build it ran before this rollout, so a real rollback can be told
+                // apart from a third build flashed over USB
+                t.prev_fw = Some(*fw);
             }
+            Progress::Sent | Progress::Done | Progress::Failed => {
+                t.progress = if t.prev_fw == Some(*fw) {
+                    Progress::Failed
+                } else {
+                    Progress::Unknown
+                };
+            }
+            Progress::Unknown => {}
         }
     }
 
     /// `id` asks for the image at `offset`: whether to answer.
     pub fn fetch(&mut self, id: &[u8; 6], offset: u32) -> bool {
         let len = self.len;
-        match self.get(id) {
+        match self.get(id).map(|t| &mut t.progress) {
             Some(p @ (Progress::Waiting | Progress::Sending(_) | Progress::Sent)) => {
                 *p = if offset as usize + CHUNK >= len as usize {
                     Progress::Sent
@@ -359,6 +383,7 @@ impl fmt::Display for Progress {
             Progress::Sent => f.write_str("restarting into the update"),
             Progress::Done => f.write_str("updated"),
             Progress::Failed => f.write_str("<span class=bad>update rolled back</span>"),
+            Progress::Unknown => f.write_str("unknown firmware"),
         }
     }
 }
@@ -372,7 +397,10 @@ fn rollout_line(w: &mut impl Write, r: Option<&Rollout>, id: &[u8; 6]) -> fmt::R
     if let Progress::Sending(o) = p {
         write!(w, " {}%", o as u64 * 100 / r.len.max(1) as u64)?;
     }
-    write!(w, " · {}", Esc(fw_str(&r.fw)))
+    if p != Progress::Unknown {
+        write!(w, " · {}", Esc(fw_str(&r.fw)))?;
+    }
+    Ok(())
 }
 
 /// The gateway's own state, for the page's footer.
@@ -991,9 +1019,12 @@ mod tests {
         let (a, b, c) = (*b"aaaaaa", *b"bbbbbb", *b"cccccc");
         let new = *b"0.4.0-abcdef";
         let old = *b"0.3.0-123456";
+        let other = *b"0.5.0-999999";
         let mut r = Rollout::new(new, 300, &[a, b]);
         assert!(r.offer(&a) && r.offer(&b) && !r.offer(&c));
         assert!(!r.fetch(&c, 0)); // not a target
+        r.heard(&a, &old);
+        assert!(r.offer(&a));
         assert!(r.fetch(&a, 0));
         assert_eq!(r.progress(&a), Some(Progress::Sending(0)));
         assert!(r.fetch(&a, 256)); // the last chunk
@@ -1006,13 +1037,30 @@ mod tests {
         let mut r2 = r;
         r2.heard(&a, &old);
         assert_eq!(r2.progress(&a), Some(Progress::Failed));
+        // a third build flashed over USB isn't a rollback: unknown firmware
+        let mut r3 = r;
+        r3.heard(&a, &other);
+        assert_eq!(r3.progress(&a), Some(Progress::Unknown));
+        assert!(!r3.offer(&a) && !r3.fetch(&a, 0));
+        let mut line = String::new();
+        rollout_line(&mut line, Some(&r3), &a).unwrap();
+        assert_eq!(line, "<br>unknown firmware");
+        // even after a real rollback, a third build flashed over USB becomes unknown firmware
+        r2.heard(&a, &other);
+        assert_eq!(r2.progress(&a), Some(Progress::Unknown));
         // b gets it all but comes back on its old build: rolled back, and left alone
+        r.heard(&b, &old);
         r.fetch(&b, 256);
         r.heard(&b, &old);
         assert_eq!(r.progress(&b), Some(Progress::Failed));
         assert!(!r.offer(&b) && !r.fetch(&b, 0));
-        // a node already on the build is done without fetching
+        // a node already on the build is done without fetching; a later third build is unknown
         let mut r = Rollout::new(new, 300, &[a]);
+        r.heard(&a, &new);
+        assert_eq!(r.progress(&a), Some(Progress::Done));
+        r.heard(&a, &other);
+        assert_eq!(r.progress(&a), Some(Progress::Unknown));
+        // if it later reports the target build again, it's done
         r.heard(&a, &new);
         assert_eq!(r.progress(&a), Some(Progress::Done));
         // one still waiting that reports its old build keeps waiting
