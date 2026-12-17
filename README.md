@@ -60,9 +60,9 @@ just flash-node   # Linux: builds, then flashes the next board on USB (scripts/f
 ```
 
 The script writes the node's key into its `creds` partition and flashes `bootloader/bootloader.bin`,
-ESP-IDF's bootloader with rollback on (`bootloader/build.sh` rebuilds it with Docker; espflash's
-own can't roll back). That USB flash is the only one a node needs: it then joins by itself and
-updates over the air.
+ESP-IDF's bootloader with rollback, fast deep-sleep wake (skipping app validation), and WARN-only
+logging (`bootloader/build.sh` rebuilds it with Docker; espflash's own can't roll back). That USB
+flash is the only one a node needs: it then joins by itself and updates over the air.
 
 - A node is on USB only for 30 s after power-on or RESET, since deep sleep turns USB off. The
   script waits for a new board to appear: press RESET whenever it's ready.

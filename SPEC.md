@@ -96,7 +96,9 @@ after the gateway acks them.
   so the PSRAM ring from s3-sensors doesn't carry over. The ring is placed with
   `#[esp_hal::ram(unstable(rtc_fast, persistent))]`, which takes types valid in any bit pattern.
 - **Size:** 256 samples, each packed into 12 bytes: `u32 ts_s`, `i16 temp_cC` (centi-°C),
-  `u16 rh_cP` (centi-%), `u8 flags`, 3 bytes padding. About 3 KB of the 8 KB of RTC fast memory.
+  `u16 rh_cP` (centi-%), `u8 flags`, 3 bytes padding. About 3 KB of the 8 KB of RTC fast memory
+  (the top 16 bytes, `0x600FFFF0..0x60100000`, are reserved for ESP-IDF's deep-sleep fast-boot
+  cache).
 - **Timestamps are frozen once.** Normally `ts_s` is epoch seconds (a u32 lasts until 2106),
   computed when the sample is taken from the last sync plus the elapsed RTC time, scaled by the
   measured clock rate. Before the first time sync, `ts_s` holds raw RTC seconds and the sample
@@ -248,7 +250,11 @@ inactive slot, verifies the SHA-256, switches slots and reboots.
 - **Rollback:** the new image starts in pending-verify state and marks itself valid only after its
   first acked send. This needs a second-stage bootloader built with
   `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` (`bootloader/`), flashed once over USB; an image that
-  crashes on boot was shown to roll back.
+  crashes on boot was shown to roll back. Because the bootloader also enables
+  `CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP` (and `CONFIG_BOOTLOADER_LOG_LEVEL_WARN`),
+  `node.rs` clears the bootloader's 16-byte RTC fast-boot cache before deep sleep whenever an
+  unconfirmed trial image hasn't confirmed or on panic (`custom_halt`) so rollback still runs on
+  the next wake.
 - Every status row carries `fw_version`, so a rollout is visible in QuestDB.
 
 ## Flash layout
@@ -257,7 +263,7 @@ The 4 MB flash holds the bootloader, two app slots for OTA, and three small data
 
 | Offset | Size | Name | What it holds | Who writes it |
 |---|---|---|---|---|
-| 0x0000 | 32 KB | bootloader | ESP-IDF second-stage bootloader, with rollback enabled | First USB flash only |
+| 0x0000 | 32 KB | bootloader | ESP-IDF second-stage bootloader (rollback, fast deep-sleep wake, WARN logging) | First USB flash only |
 | 0x8000 | 4 KB | partition table | This table | First USB flash only |
 | 0x9000 | 4 KB | creds | Node: its ESP-NOW key (`src/keys.rs`) | `scripts/flash-node.sh` |
 | 0xA000 | 8 KB | settings | Gateway: node names, unit, wake interval, address overrides | The gateway's Settings page |

@@ -137,15 +137,47 @@ const PANIC_REASON: u32 = 255;
 static mut PANICKED: u32 = 0;
 const PANICKED_MAGIC: u32 = 0x7EF0_DEAD;
 
+// ESP-IDF's bootloader (`CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP=y`) reserves the top
+// 16 bytes of ESP32-S3 RTC FAST RAM (`0x600F_FFF0..0x6010_0000`) for `rtc_retain_mem_t`.
+// esp-hal's linker script maps all 8 KiB from `0x600F_E000` upward without reserving those bytes,
+// so fail at compile time if our `.rtc_fast.persistent` statics ever approach them.
+const RTC_FAST_SIZE: usize = 8192;
+const BOOTLOADER_RTC_RETAIN_SIZE: usize = 16;
+const BOOTLOADER_RTC_RETAIN_ADDR: usize = 0x600F_FFF0;
+const _: () = assert!(
+    core::mem::size_of::<State>() + core::mem::size_of::<u32>() + core::mem::align_of::<State>()
+        <= RTC_FAST_SIZE - BOOTLOADER_RTC_RETAIN_SIZE
+);
+
+/// Zeroes ESP-IDF's 16-byte `rtc_retain_mem_t` at the top of RTC FAST RAM
+/// (`0x600F_FFF0..0x6010_0000`). With `CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP=y`, the
+/// bootloader caches the running partition there even while an OTA trial is `PENDING_VERIFY`.
+/// Clearing it invalidates its CRC32 so the next deep-sleep wake falls back to full `otadata` /
+/// rollback / SHA-256 validation instead of fast-booting the cached slot.
+fn invalidate_bootloader_fast_boot() {
+    let base = BOOTLOADER_RTC_RETAIN_ADDR as *mut u32;
+    // SAFETY: `0x600F_FFF0..0x6010_0000` is the 16-byte RTC FAST RAM slot reserved for ESP-IDF's
+    // bootloader (`CONFIG_BOOTLOADER_RESERVE_RTC_MEM`), disjoint from `STATE` and `PANICKED`
+    // (guarded by the size assertion above), and only written right before entering deep sleep.
+    unsafe {
+        for i in 0..(BOOTLOADER_RTC_RETAIN_SIZE / core::mem::size_of::<u32>()) {
+            core::ptr::write_volatile(base.add(i), 0);
+        }
+    }
+}
+
 /// A panic sleeps the node for a wake interval instead of hanging it awake: the wake after is an
 /// ordinary deep-sleep wake, so the RTC ring survives, and a panic on every boot costs one wake a
-/// minute rather than a reboot loop. device_status shows it as reset_reason 255.
+/// minute rather than a reboot loop. device_status shows it as reset_reason 255. Clears the
+/// bootloader's fast-boot cache so a panic on an unconfirmed OTA trial still rolls back (and any
+/// post-panic wake runs full image validation).
 #[unsafe(no_mangle)]
 fn custom_halt() -> ! {
     // SAFETY: a plain word written by value, never borrowed; we're dying, so nothing else will
     // touch it or LPWR again
     unsafe {
         *core::ptr::addr_of_mut!(PANICKED) = PANICKED_MAGIC;
+        invalidate_bootloader_fast_boot();
         Rtc::new(esp_hal::peripherals::RTC_TIMER::steal())
             .rwdt
             .disable();
@@ -284,6 +316,7 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
     // A new image is on trial until its first reply from the gateway, in this boot: the
     // bootloader abandons it at the next wake otherwise. Only a cold boot can be the first.
     let on_trial = cold && flash::on_trial(&mut flash);
+    let mut confirmed = false;
     let creds = flash::creds(&mut flash);
     if creds.is_none() {
         warn!("no key in creds: this node won't reach the gateway until scripts/flash-node.sh");
@@ -348,8 +381,10 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
             st.panics = 0;
         }
         if on_trial && flags.is_some() {
-            flash::confirm(&mut flash);
-            st.update_skip = 0; // the update took: the backoff was for a failed one
+            confirmed = flash::confirm(&mut flash);
+            if confirmed {
+                st.update_skip = 0; // the update took: the backoff was for a failed one
+            }
         }
         st.update_skip = st.update_skip.saturating_sub(1);
         if flags.is_some_and(|f| f & UPDATE != 0) {
@@ -395,6 +430,11 @@ async fn main(_spawner: embassy_executor::Spawner) -> ! {
         (now - woke_us) / 1000,
         sleep_us / 1000
     );
+    if on_trial && !confirmed {
+        // ESP-IDF caches the trial slot in rtc_retain_mem even while PENDING_VERIFY; clear it so
+        // the next deep-sleep wake goes through otadata and rolls back instead of fast-booting it.
+        invalidate_bootloader_fast_boot();
+    }
     rtc.rwdt.disable();
     let mut lp = LowPower::new(peripherals.LPWR);
     lp.set_wakeup_deadline(

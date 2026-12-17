@@ -64,14 +64,20 @@ pub fn on_trial(flash: &mut FlashStorage) -> bool {
     booted(flash).is_some_and(|b| slots::on_trial(&mut Storage(flash), b.n))
 }
 
-/// See `slots::confirm`.
-pub fn confirm(flash: &mut FlashStorage) {
+/// See `slots::confirm`. Returns whether this image was marked valid.
+pub fn confirm(flash: &mut FlashStorage) -> bool {
     let done = booted(flash)
         .ok_or("can't tell which slot is running")
         .and_then(|b| slots::confirm(&mut Storage(flash), b.n));
     match done {
-        Ok(()) => info!("update confirmed: this image stays"),
-        Err(e) => error!("couldn't mark this image valid ({e}); it rolls back at the next boot"),
+        Ok(()) => {
+            info!("update confirmed: this image stays");
+            true
+        }
+        Err(e) => {
+            error!("couldn't mark this image valid ({e}); it rolls back at the next boot");
+            false
+        }
     }
 }
 
