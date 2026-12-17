@@ -64,6 +64,8 @@ module gw_cover() difference() {
     cylinder(d = btn_d, h = 30, $fn = 24);
     translate([0, 0, gw_H - btn_z - 0.5]) cylinder(d1 = btn_d, d2 = btn_d + 3, h = 1.5 + 0.01, $fn = 24);   // funnel
   }
+  for (b = btn_labels) at(gpos(b[0]) + [0, btn_label_off], gw_H - id_depth)
+    linear_extrude(id_depth + 0.01) text(b[1], size = btn_label_size, font = "Liberation Sans:style=Bold", halign = "center", valign = "center");
   // USB-C plug, as a node's opening: 13 wide, 8 from under the board to over the socket
   translate([-gw_t - 1, gy + f_usb[1] - usb_open[1] / 2, gz - 3.2]) cube([gw_t + 2, usb_open[1], usb_open[0]]);
   // air in low along both long sides, out through the top over the S3 module

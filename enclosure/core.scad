@@ -108,6 +108,14 @@ module button_holes() for (b = [f_reset, f_boot]) let(p = fpos(b)) translate([p.
 module button_tubes() for (b = [f_reset, f_boot]) let(p = fpos(b))
   translate([p.x, wall - 0.5, p.z]) rotate([-90, 0, 0]) cylinder(d = btn_d + 2, h = btn_top, $fn = 24);   // ends 0.5 off it
 
+// R and B above the button holes, cut into the back: prints on the bed, read from behind.
+btn_labels = [[f_reset, "R"], [f_boot, "B"]];
+btn_label_size = 4.5;
+btn_label_off = 6.8;          // above each hole centre (funnel radius is 3.1)
+module button_labels() for (b = btn_labels) let(p = fpos(b[0]))
+  translate([p.x, -0.01, p.z + btn_label_off]) rotate([90, 0, 0]) mirror([0, 0, 1])
+    linear_extrude(id_depth + 0.01) text(b[1], size = btn_label_size, font = "Liberation Sans:style=Bold", halign = "center", valign = "center");
+
 // To hang it on a wall: a keyhole for a pan-head screw, its head into the space behind the battery,
 // between the fins and clear of the cable's run.
 key_c = [batt_x + 15, (bay_z + board_z) / 2 - 3];
@@ -188,6 +196,7 @@ module core() {
         batt_label();
         usb_cut();
         button_holes();
+        button_labels();
         keyhole();
         id_label();
       }

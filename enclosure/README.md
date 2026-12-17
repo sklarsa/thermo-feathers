@@ -41,7 +41,7 @@ on a screw.
   slide in from the front, and the shell's front plate keeps them there.
 - **Prints without supports.** The core prints back down, so every wall, fin and post rises
   straight off the bed. Shells print front down, as the shell.scad notes say.
-- **Button holes** in the back reach RESET and BOOT with a toothpick or a SIM tool: hold BOOT,
+- **Button holes** in the back (marked R and B) reach RESET and BOOT with a toothpick or a SIM tool: hold BOOT,
   tap RESET, to flash a factory-fresh or wedged board over USB. A tube runs each hole to its
   button, so the STEMMA QT cable can't cover it. The CHG LED is next to the USB socket and shows through
   its opening.
@@ -111,7 +111,7 @@ counterbores.
 - Print `stl/gw_base.stl` flat and `stl/gw_cover.stl` top down, no supports.
 - 6 × M2.5 × 6 screws: two from inside, down through the Feather's USB-end holes into its
   standoffs; four from underneath, up through the counterbored holes into the cover's posts.
-- RESET and BOOT through funnelled holes in the top, as on a node. Air comes in low along the
+- RESET and BOOT through funnelled holes in the top (marked R and B), as on a node. Air comes in low along the
   sides and leaves through slots over the S3 module.
 - `part="gw_check"` intersects the Feather with both parts: it should come out empty.
 
