@@ -28,9 +28,16 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_backtrace as _;
 use esp_hal::{
     clock::CpuClock,
+    gpio::{Level, Output, OutputConfig},
+    i2c::master::{Config as I2cConfig, I2c},
     psram::Psram,
     rng::Rng,
     rtc_cntl::{Rtc, RwdtStage, RwdtStageAction, SocResetReason},
+    spi::{
+        Mode as SpiMode,
+        master::{Config as SpiConfig, Spi},
+    },
+    time::Rate,
     timer::timg::TimerGroup,
 };
 use esp_radio::esp_now::{EspNow, EspNowWifiInterface, PeerInfo};
@@ -50,6 +57,9 @@ use thermo_feathers::sha256::sha256;
 
 #[path = "../flash.rs"]
 mod flash;
+#[path = "../tft.rs"]
+mod tft;
+use thermo_feathers::display;
 use thermo_feathers::proto::{self, CHUNK, FRAME_MAX, Frame, Reply, UPDATE};
 use thermo_feathers::web::{self, Nodes, Rollout, SETTINGS_LEN, Seen, Settings};
 use thermo_feathers::*;
@@ -84,6 +94,28 @@ const PASSWORD: &str = env!("WIFI_PASSWORD");
 const MASTER: &str = env!("THERMO_MASTER");
 const QUESTDB: &str = env!("QUESTDB_ADDR"); // ip:port of QuestDB's HTTP endpoint, e.g. 192.168.1.10:9000
 const NTP_SERVER: &str = "pool.ntp.org";
+/// Local clock offset from UTC in minutes for the TFT clock (override with `TZ_OFFSET_MIN`).
+const TZ_OFFSET_MIN: i64 = match option_env!("TZ_OFFSET_MIN") {
+    Some(s) => parse_i64(s),
+    None => -300,
+};
+
+const fn parse_i64(s: &str) -> i64 {
+    let b = s.as_bytes();
+    let (neg, mut i) = if !b.is_empty() && b[0] == b'-' {
+        (true, 1)
+    } else {
+        (false, 0)
+    };
+    let mut v = 0i64;
+    while i < b.len() {
+        if b[i] >= b'0' && b[i] <= b'9' {
+            v = v * 10 + (b[i] - b'0') as i64;
+        }
+        i += 1;
+    }
+    if neg { -v } else { v }
+}
 /// A new gateway image that hasn't reached WiFi, the time server and QuestDB by then restarts, and
 /// the bootloader goes back to the old one. Nodes don't come into it: an image that can't hear
 /// them still takes the next upload, and dead nodes mustn't block one.
@@ -117,6 +149,13 @@ static SYMBOLS: Symbols<128, 24> = Symbols::sized();
 /// The web page's settings, and what each node last sent.
 static UI: BlockingMutex<CriticalSectionRawMutex, RefCell<(Settings, Nodes)>> =
     BlockingMutex::new(RefCell::new((Settings::DEFAULT, Nodes::EMPTY)));
+/// 12-hour temperature sparkline history per node for the 3.5" TFT display.
+static HISTORY: BlockingMutex<CriticalSectionRawMutex, RefCell<display::History>> =
+    BlockingMutex::new(RefCell::new(display::History::EMPTY));
+/// Gateway IPv4 address once DHCP binds (big-endian packed bytes), for the TFT footer.
+static GW_IP: AtomicU32 = AtomicU32::new(0);
+/// Set whenever UI/settings/network state changes so the TFT redraws promptly.
+static DISPLAY_DIRTY: AtomicBool = AtomicBool::new(true);
 static QWP_STATS: Stats = Stats::new();
 /// Frames of ours without a good tag: how many, and the device ID of the last.
 static UNSIGNED: BlockingMutex<CriticalSectionRawMutex, Cell<(u32, [u8; 6])>> =
@@ -242,13 +281,14 @@ async fn main(spawner: Spawner) -> ! {
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
-    // PSRAM: QWP body and TCP tx buffer, then the ring.
+    // PSRAM: QWP body, TCP tx buffer, 60 KB TFT band buffer, then the ring.
     let psram = mk_static!(Psram, Psram::new(peripherals.PSRAM, Default::default()));
     let (ptr, size) = psram.raw_parts();
     // SAFETY: PSRAM is mapped for the program's lifetime and only handed out here, once.
     let mem: &'static mut [u8] = unsafe { core::slice::from_raw_parts_mut(ptr, size) };
     let (body, rest) = mem.split_at_mut(BODY_LEN);
     let (tcp_tx, rest) = rest.split_at_mut(TCP_TX_LEN);
+    let (tft_band, rest) = rest.split_at_mut(display::BAND_BYTES);
     let (ring_mem, image_mem) = rest.split_at_mut(RING_BYTES);
     info!("node image space: {} KB", image_mem.len() / 1024);
     IMAGE.lock(|i| i.borrow_mut().buf = Some(image_mem));
@@ -285,9 +325,36 @@ async fn main(spawner: Spawner) -> ! {
     let (stack, runner) = embassy_net::new(
         Interface::station(),
         embassy_net::Config::dhcpv4(Default::default()),
-        mk_static!(StackResources<6>, StackResources::<6>::new()),
+        mk_static!(StackResources<8>, StackResources::<8>::new()),
         seed,
     );
+
+    // 3.5" 480x320 TFT FeatherWing V2: HX8357D on SPI2 + TSC2007 touch on I2C0.
+    let spi = Spi::new(
+        peripherals.SPI2,
+        SpiConfig::default()
+            .with_frequency(Rate::from_mhz(24))
+            .with_mode(SpiMode::_0),
+    )
+    .unwrap()
+    .with_sck(peripherals.GPIO36)
+    .with_mosi(peripherals.GPIO35)
+    .with_miso(peripherals.GPIO37);
+    let tft_dev = tft::Hx8357d::new(
+        spi,
+        Output::new(peripherals.GPIO9, Level::High, OutputConfig::default()),
+        Output::new(peripherals.GPIO10, Level::High, OutputConfig::default()),
+        Output::new(peripherals.GPIO5, Level::High, OutputConfig::default()),
+    );
+    let i2c_power = Output::new(peripherals.GPIO7, Level::High, OutputConfig::default());
+    let i2c = I2c::new(
+        peripherals.I2C0,
+        I2cConfig::default().with_frequency(Rate::from_khz(100)),
+    )
+    .unwrap()
+    .with_sda(peripherals.GPIO3)
+    .with_scl(peripherals.GPIO4);
+    let touch = tft::Tsc2007::new(i2c, i2c_power);
 
     spawner.spawn(connection(controller).unwrap());
     spawner.spawn(net_task(runner).unwrap());
@@ -308,6 +375,8 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(report(stack, ring).unwrap());
     spawner.spawn(http(stack, ring).unwrap());
     spawner.spawn(healthy(trial, ring).unwrap());
+    spawner.spawn(backfill_history(stack).unwrap());
+    spawner.spawn(display_task(tft_dev, touch, tft_band, ring).unwrap());
     spawner.spawn(watchdog(mk_static!(Rtc<'static>, rtc)).unwrap());
 
     espnow(esp, ring).await
@@ -421,6 +490,19 @@ async fn espnow(mut esp: EspNow, ring: Shared) -> ! {
                     )
                 });
                 UI.lock(|u| u.borrow_mut().1.heard(seen, &samples[..n as usize]));
+                if let Some(g) = samples[..n as usize]
+                    .iter()
+                    .rev()
+                    .find(|x| !x.temp_c().is_nan())
+                {
+                    let ts_s = if SYNCED.load(Relaxed) {
+                        (now_us() / 1_000_000).max(0) as u64
+                    } else {
+                        Instant::now().as_secs()
+                    };
+                    HISTORY.lock(|h| h.borrow_mut().record(id, ts_s, g.temp_c()));
+                }
+                DISPLAY_DIRTY.store(true, Relaxed);
                 let offer = IMAGE
                     .lock(|i| {
                         i.borrow_mut().rollout.as_mut().map(|r| {
@@ -606,6 +688,185 @@ async fn watchdog(rtc: &'static mut Rtc<'static>) {
     }
 }
 
+fn local_clock_hm() -> Option<(u8, u8)> {
+    if !SYNCED.load(Relaxed) {
+        return None;
+    }
+    let secs = now_us() / 1_000_000 + TZ_OFFSET_MIN * 60;
+    let day_s = secs.rem_euclid(86_400);
+    Some(((day_s / 3600) as u8, ((day_s % 3600) / 60) as u8))
+}
+
+/// One-shot boot task: queries QuestDB `/exp` for the last 12 hours of 15-minute room averages
+/// so the TFT sparklines populate immediately on startup instead of waiting 12 hours.
+#[embassy_executor::task]
+async fn backfill_history(stack: Stack<'static>) {
+    // Fully percent-encoded:
+    // SELECT cast(ts AS LONG) / 900000000,device,round(avg(temp_c),2)
+    // FROM room_readings WHERE ts>=dateadd('h',-12,now()) AND flags=0 SAMPLE BY 15m
+    const REQ: &[u8] = b"GET /exp?query=SELECT%20cast%28ts%20AS%20LONG%29%20%2F%20900000000%2Cdevice%2Cround%28avg%28temp_c%29%2C2%29%20FROM%20room_readings%20WHERE%20ts%3E%3Ddateadd%28%27h%27%2C-12%2Cnow%28%29%29%20AND%20flags%3D0%20SAMPLE%20BY%2015m HTTP/1.1\r\nHost: questdb\r\nConnection: close\r\n\r\n";
+
+    stack.wait_config_up().await;
+    let (mut rx, mut tx) = ([0u8; 2048], [0u8; 512]);
+    let mut chunk = [0u8; 512];
+    let mut line = [0u8; 128];
+
+    loop {
+        let addr = QWP_ADDR.get();
+        let mut sock = TcpSocket::new(stack, &mut rx, &mut tx);
+        sock.set_timeout(Some(Duration::from_secs(10)));
+        if sock.connect(addr).await.is_ok() {
+            write_all(&mut sock, REQ).await;
+            let mut seeded = display::History::EMPTY;
+            let mut in_body = false;
+            let mut hdr_state = 0u8;
+            // Chunked transfer state: Some(n) = reading n payload bytes, None = reading hex size line
+            let mut chunk_rem: Option<usize> = None;
+            let mut skip_crlf: u8 = 0;
+            let mut hex_val: usize = 0;
+            let mut hex_any = false;
+            let mut llen = 0usize;
+            let mut loaded = 0usize;
+            let mut done = false;
+
+            while !done {
+                match sock.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        for &b in &chunk[..n] {
+                            if !in_body {
+                                hdr_state = match (hdr_state, b) {
+                                    (0, b'\r') => 1,
+                                    (1, b'\n') => 2,
+                                    (2, b'\r') => 3,
+                                    (3, b'\n') => {
+                                        in_body = true;
+                                        4
+                                    }
+                                    (_, b'\r') => 1,
+                                    _ => 0,
+                                };
+                                continue;
+                            }
+                            if skip_crlf > 0 {
+                                if b == b'\n' {
+                                    skip_crlf = 0;
+                                }
+                                continue;
+                            }
+                            match chunk_rem {
+                                None => {
+                                    if b == b'\n' {
+                                        if hex_any {
+                                            if hex_val == 0 {
+                                                done = true;
+                                                break;
+                                            }
+                                            chunk_rem = Some(hex_val);
+                                            hex_val = 0;
+                                            hex_any = false;
+                                        }
+                                    } else if let Some(d) = match b {
+                                        b'0'..=b'9' => Some((b - b'0') as usize),
+                                        b'a'..=b'f' => Some((b - b'a' + 10) as usize),
+                                        b'A'..=b'F' => Some((b - b'A' + 10) as usize),
+                                        _ => None,
+                                    } {
+                                        hex_val = (hex_val << 4) | d;
+                                        hex_any = true;
+                                    }
+                                }
+                                Some(rem) => {
+                                    if b == b'\n' {
+                                        if let Ok(s) = core::str::from_utf8(&line[..llen])
+                                            && seeded.record_csv_line(s)
+                                        {
+                                            loaded += 1;
+                                        }
+                                        llen = 0;
+                                    } else if b != b'\r' && llen < line.len() {
+                                        line[llen] = b;
+                                        llen += 1;
+                                    }
+                                    if rem <= 1 {
+                                        chunk_rem = None;
+                                        skip_crlf = 1;
+                                    } else {
+                                        chunk_rem = Some(rem - 1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if llen > 0
+                && let Ok(s) = core::str::from_utf8(&line[..llen])
+                && seeded.record_csv_line(s)
+            {
+                loaded += 1;
+            }
+            sock.close();
+            if loaded > 0 {
+                HISTORY.lock(|h| h.borrow_mut().merge_seeded(seeded));
+                DISPLAY_DIRTY.store(true, Relaxed);
+                info!("tft: seeded {loaded} 12h trend points from QuestDB");
+                return;
+            }
+            warn!("tft: QuestDB trend backfill returned 0 rows, retrying");
+        } else {
+            warn!("tft: QuestDB trend backfill connect failed, retrying");
+        }
+        Timer::after_secs(15).await;
+    }
+}
+
+#[embassy_executor::task]
+async fn display_task(
+    mut tft: tft::Hx8357d,
+    mut touch: tft::Tsc2007,
+    band: &'static mut [u8],
+    ring: Shared,
+) {
+    tft.init().await;
+    let mut view = display::ViewState::default();
+    let mut tracker = display::TouchTracker::new();
+    let mut last_draw = Instant::now()
+        .checked_sub(Duration::from_secs(10))
+        .unwrap_or_else(Instant::now);
+
+    loop {
+        let sample = touch.sample().await;
+        let (settings, nodes) = UI.lock(|u| *u.borrow());
+        let touched =
+            tracker.update(sample, &mut view, &settings, &nodes) == display::Action::Changed;
+        let dirty = DISPLAY_DIRTY.swap(false, Relaxed);
+
+        if touched || dirty || last_draw.elapsed() >= Duration::from_secs(5) {
+            let history = HISTORY.lock(|h| *h.borrow());
+            let bar = display::StatusBar {
+                up_s: Instant::now().as_secs(),
+                channel: WIFI_CHANNEL.load(Relaxed),
+                waiting: ring.lock(|r| r.borrow().len()),
+                last_error: QWP_STATS.last_error.load(Relaxed),
+                ip: GW_IP.load(Relaxed).to_be_bytes(),
+                clock_hm: local_clock_hm(),
+            };
+            for bi in 0..(display::HEIGHT / display::BAND_H) {
+                let y0 = bi * display::BAND_H;
+                {
+                    let mut c = display::Canvas::new(y0, display::BAND_H, band);
+                    display::render_band(&mut c, &settings, &nodes, &history, &bar, &view);
+                }
+                tft.write_band(y0 as u16, display::BAND_H as u16, band)
+                    .await;
+            }
+            last_draw = Instant::now();
+        }
+        Timer::after_millis(40).await;
+    }
+}
+
 #[embassy_executor::task]
 async fn net_task(mut runner: Runner<'static, Interface>) {
     runner.run().await
@@ -640,7 +901,10 @@ async fn sender(stack: Stack<'static>, ring: Shared, buffers: Buffers<Rec>) {
 async fn report(stack: Stack<'static>, ring: Shared) {
     stack.wait_config_up().await;
     if let Some(c) = stack.config_v4() {
-        info!("gateway at {}", c.address.address());
+        let addr = c.address.address();
+        info!("gateway at {addr}");
+        GW_IP.store(u32::from_be_bytes(addr.octets()), Relaxed);
+        DISPLAY_DIRTY.store(true, Relaxed);
     }
     loop {
         Timer::after_secs(60).await;
@@ -959,6 +1223,7 @@ fn respond(route: Route, body: &[u8], ring: Shared) -> (alloc::string::String, b
             }
             UI.lock(|u| u.borrow_mut().0 = s);
             save(&s);
+            DISPLAY_DIRTY.store(true, Relaxed);
             info!(
                 "settings: {} wake {} s, questdb {:?}, ntp {:?}",
                 if s.fahrenheit { "°F" } else { "°C" },
@@ -1024,6 +1289,7 @@ fn rename(body: &[u8], ring: Shared) -> Result<(), &'static str> {
     });
     let stored = stored.ok_or("No room for another name: clear one first.")?;
     save(&s);
+    DISPLAY_DIRTY.store(true, Relaxed);
     let room = core::str::from_utf8(&copy[..stored]).unwrap_or("");
     info!("rename {}: {room:?}", id_str(&id));
     if room.is_empty() {

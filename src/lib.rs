@@ -3,6 +3,8 @@
 
 pub use qwp_embedded as qwp;
 
+pub mod display;
+mod font_data;
 pub mod image;
 pub mod keys;
 pub mod otadata;
