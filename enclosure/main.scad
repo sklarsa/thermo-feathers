@@ -57,9 +57,17 @@ if (part == "gw_assembly") { color(core_color) gw_base(); gw_feather(); color("#
 if (part == "gw_check") intersection() { gw_feather(); union() { gw_base(); gw_cover(); } }
 if (part == "gw_tft_bezel" || part == "gw_tft_front") gw_tft_print_bezel();
 if (part == "gw_tft_body" || part == "gw_tft_stand") gw_tft_print_body();
-if (part == "gw_tft_assembly") gw_tft_on_desk() { color("#2c3038") gw_tft_bezel(); gw_tft_hardware(); color("#3a3d45", 0.85) gw_tft_body(); }
+if (part == "gw_tft_dock") gw_tft_dock();
+if (part == "gw_tft_assembly") {
+  translate([0, 0, 3.0]) gw_tft_on_desk() { color("#2c3038") gw_tft_bezel(); gw_tft_hardware(); color("#3a3d45", 0.85) gw_tft_body(); }
+  color("#242830") gw_tft_dock();
+}
 if (part == "gw_tft_exploded") gw_tft_on_desk() { color("#2c3038") translate([0, 0, -22]) gw_tft_bezel(); gw_tft_hardware(); color("#3a3d45") translate([0, 0, 16]) gw_tft_body(); }
 if (part == "gw_tft_check") intersection() { gw_tft_hardware(); union() { gw_tft_bezel(); gw_tft_body(); } }
+if (part == "gw_tft_dock_check") intersection() {
+  gw_tft_dock();
+  translate([0, 0, 3.0]) gw_tft_on_desk() union() { gw_tft_bezel(); gw_tft_body(); }
+}
 if (part == "palette") for (s = shells) echo(str("SHELL|", s[0], "|", s[1], "|", s[2][0], "|", s[2][1], "|", s[2][2], "|", s[2][3]));
 
 // Section through the shell screw, seen from above. OpenCSG paints every cut face one colour, so

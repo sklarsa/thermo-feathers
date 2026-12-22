@@ -334,3 +334,67 @@ module gw_tft_on_desk() {
         rotate([90, 0, 0])
           children();
 }
+
+// ---- Part 3: Slip-In Anti-Tip Desk Dock (prints flat on Z = 0, zero supports!) ----
+// Your already-printed gw_tft_front + gw_tft_stand drops straight into the two angled pockets
+// (+0.4 mm slip fit). Adds a +32 mm rear anti-tip heel, a +15 mm left outrigger under the USB-C
+// side with a drop-in desk-level cord keeper (stops stiff USB-C cables dragging it over), and two
+// top-open 25 mm coin/washer weight wells behind the screen (zero overhangs).
+module gw_tft_dock() {
+  // Exact desk-plane Y bounds of the enclosure's two feet in gw_tft_on_desk() coordinates:
+  foot_y0 = desk_y(0) * sin(stand_tilt);
+  foot_y1 = case_D * cos(stand_tilt) - (case_H / 2) * sin(stand_tilt);
+  foot_cx = case_W / 2 - stand_foot_w / 2 - 5;
+
+  dock_x0 = -case_W / 2 - 15.0;    // +15 mm left outrigger under USB-C cable
+  dock_x1 =  case_W / 2 + 3.0;     // clean 3 mm border on right
+  dock_y0 = foot_y0 - 5.0;         // 5 mm front lip capturing the front toes
+  dock_y1 = foot_y1 + 32.0;        // +32 mm rear anti-tip stabilizer heel
+  dock_W  = dock_x1 - dock_x0;
+  dock_D  = dock_y1 - dock_y0;
+  dock_cx = (dock_x0 + dock_x1) / 2;
+  dock_cy = (dock_y0 + dock_y1) / 2;
+  dock_h  = 11.0;                  // 8 mm deep angled foot pockets above a 3 mm solid floor
+  floor_z = 3.0;
+  dock_clr = 0.4;                  // easy slip-in clearance per side
+
+  // Y offset of the 20-deg tilted enclosure planes at height Z above the dock floor
+  function y_at(y_base, z) = y_base + (z - floor_z) * tan(stand_tilt);
+
+  difference() {
+    union() {
+      // Main flat stabilizer base (prints 100% flat on bed, zero overhangs)
+      translate([dock_cx, dock_cy, 0])
+        linear_extrude(dock_h)
+          tft_outline(dock_W, dock_D, 5.0);
+
+      // Left-side desk-level USB-C cord keeper rising cleanly off the left outrigger:
+      // drop the USB-C cable straight down from the top into the 5.2 mm channel so all cable
+      // tension anchors at desk height instead of pulling sideways on the mid-height port.
+      translate([dock_x0 + 8.0, foot_y0 + (foot_y1 - foot_y0) * 0.65, 0])
+        linear_extrude(dock_h + 6.0)
+          difference() {
+            offset(r = 3.0, $fn = 24) square([9.5, 16.0], center = true);
+            square([5.2, 26.0], center = true);
+          }
+    }
+
+    // Single clean angled drop-in pocket capturing the entire lower rim + both feet (+0.4 mm
+    // clearance per side all around; 20-deg sloped front & back walls match the enclosure cleanly)
+    translate([0, 0, 0])
+      rotate([0, 90, 0]) linear_extrude(case_W + 2 * dock_clr, center = true)
+        polygon([
+          [-floor_z, y_at(foot_y0 - dock_clr, floor_z)],
+          [-floor_z, y_at(foot_y1 + dock_clr, floor_z)],
+          [-24.0,    y_at(foot_y1 + dock_clr, 24.0)],
+          [-24.0,    y_at(foot_y0 - dock_clr, 24.0)],
+        ]);
+
+    // Two top-open optional weight wells in the rear heel (25.2 mm dia x 8 mm deep: fits US
+    // quarters or 1" washers for extra ballast — completely clear of the tilted enclosure!)
+    for (wx = [-18.0, 18.0])
+      translate([wx, dock_y1 - 14.5, floor_z])
+        cylinder(d = 25.2, h = dock_h, $fn = 36);
+  }
+}
+
